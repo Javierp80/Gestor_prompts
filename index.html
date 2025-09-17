@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gestor & Biblioteca de Prompts</title>
+  <style>
+    :root{--bg:#0f1115;--muted:#1a1f29;--ink:#e8eef7;--ink-dim:#a9b4c2;--accent:#6aa5ff;--accent-2:#62e4b5;--ring:#2a3342}
+    *{box-sizing:border-box}
+    html,body{height:100%}
+    body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,Segoe UI,Roboto,Helvetica,Arial}
+    header{position:sticky;top:0;z-index:5;background:linear-gradient(180deg,var(--bg),#0f111500);backdrop-filter:saturate(1.2) blur(6px);padding:10px 14px;border-bottom:1px solid #171b22}
+    header .row{display:flex;gap:8px;align-items:center}
+    h1{font-size:16px;margin:0 10px 0 0;color:var(--ink)}
+    button, input, textarea{color:var(--ink);background:var(--muted);border:1px solid #202737;border-radius:10px;padding:8px 10px}
+    button{cursor:pointer}
+    button.primary{background:var(--accent);border-color:#3e7ce2;color:#081019}
+    button.ghost{background:transparent;border-color:#212633}
+    button.small{padding:5px 8px;border-radius:8px;font-size:12px}
+    input.inline{border:none;background:transparent;outline:2px solid transparent}
+    input.inline:focus{outline:2px solid var(--accent)}
+
+    .toolbar{display:flex;gap:8px;flex-wrap:wrap}
+    .spacer{flex:1}
+
+    .board{display:flex;gap:12px;align-items:flex-start;padding:14px;overflow:auto;height:calc(100dvh - 64px)}
+    .folder{min-width:280px;max-width:360px;background:var(--muted);border:1px solid #202737;border-radius:14px;padding:10px;display:flex;flex-direction:column;gap:10px}
+    .folder.drag-over{outline:2px dashed var(--accent)}
+    .folder-header{display:flex;align-items:center;gap:8px}
+    .folder-title{font-weight:600;flex:1;padding:4px 8px;border-radius:8px}
+    .folder-title[contenteditable="true"]{outline:2px solid var(--accent);background:#151a23}
+    .cards{display:flex;flex-direction:column;gap:10px;min-height:20px}
+
+    .card{background:#121722;border:1px solid #1b2331;border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:8px;cursor:grab}
+    .card.dragging{opacity:.5}
+    .card.drag-over{outline:2px dashed var(--accent)}
+    .card-title{font-weight:600}
+    .card-title[contenteditable="true"], .card-desc[contenteditable="true"]{outline:2px solid var(--accent);background:#0f141d;border-radius:8px;padding:6px}
+    .card-desc{white-space:pre-wrap;color:var(--ink-dim)}
+    .card-actions{display:flex;gap:6px}
+
+    .empty{opacity:.6;text-align:center;border:1px dashed #2b3546;border-radius:12px;padding:16px}
+    .hint{color:var(--ink-dim);font-size:12px}
+
+    .drop-indicator{height:6px;border-radius:4px;background:var(--accent);opacity:.7;margin:-4px 0}
+
+    @media (max-width: 820px){.board{flex-direction:column;height:auto}}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <h1>📦 Biblioteca de Prompts</h1>
+      <div class="toolbar">
+        <button id="addFolderBtn" class="primary">Nueva carpeta</button>
+        <button id="addCardBtn" class="ghost">Nueva tarjeta</button>
+        <button id="exportBtn" class="ghost">Exportar</button>
+        <label class="ghost" style="padding:7px 10px;border-radius:10px;border:1px solid #202737;cursor:pointer">Importar JSON
+          <input id="importInput" type="file" accept="application/json" style="display:none" />
+        </label>
+      </div>
+      <div class="spacer"></div>
+      <div class="hint">Doble clic para editar · Arrastrar y soltar para organizar</div>
+    </div>
+  </header>
+
+  <main class="board" id="board" aria-live="polite"></main>
+
+  <template id="folderTpl">
+    <section class="folder" draggable="true" aria-label="Carpeta">
+      <div class="folder-header">
+        <div class="folder-title" contenteditable="false" role="textbox"></div>
+        <button class="small" data-action="add-card">+ Tarjeta</button>
+        <button class="small" data-action="delete-folder" title="Eliminar carpeta">🗑️</button>
+      </div>
+      <div class="cards" data-dropzone="cards"></div>
+    </section>
+  </template>
+
+  <template id="cardTpl">
+    <article class="card" draggable="true" aria-label="Tarjeta de prompt">
+      <div class="card-title" contenteditable="false"></div>
+      <div class="card-desc hint" contenteditable="false"></div>
+      <div class="card-actions">
+        <button class="small" data-action="copy">Copiar</button>
+        <button class="small" data-action="edit">Editar</button>
+        <button class="small" data-action="delete">Eliminar</button>
+      </div>
+    </article>
+  </template>
+
+  <script>
+    const STORAGE_KEY = 'promptLibrary.v1';
+
+    /*** Data Model ***/
+    let state = load() || {
+      folders: [
+        { id: uid(), name: 'Ideas', items: [] },
+        { id: uid(), name: 'Borradores', items: [] },
+      ]
+    };
+
+    function uid(){return Math.random().toString(36).slice(2,9)}
+    function save(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+    function load(){ try{ return JSON.parse(localStorage.getItem(STORAGE_KEY)); }catch(e){ return null; } }
+
+    /*** Rendering ***/
+    const board = document.getElementById('board');
+    const folderTpl = document.getElementById('folderTpl');
+    const cardTpl = document.getElementById('cardTpl');
+
+    function render(){
+      board.innerHTML = '';
+      state.folders.forEach(folder => board.appendChild(renderFolder(folder)));
+      if(!state.folders.length){
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'No hay carpetas. Crea la primera para comenzar.';
+        board.appendChild(empty);
+      }
+    }
+
+    function renderFolder(folder){
+      const el = folderTpl.content.firstElementChild.cloneNode(true);
+      el.dataset.id = folder.id;
+
+      const title = el.querySelector('.folder-title');
+      title.textContent = folder.name;
+
+      title.addEventListener('dblclick', () => enableInlineEdit(title, newName => {
+        folder.name = newName.trim() || 'Sin nombre';
+        save(); render();
+      }));
+
+      el.querySelector('[data-action="add-card"]').addEventListener('click', () => {
+        const card = { id: uid(), title: 'Nuevo prompt', desc: 'Escribe aquí la descripción o el prompt completo.' };
+        folder.items.push(card); save(); render();
+      });
+
+      el.querySelector('[data-action="delete-folder"]').addEventListener('click', () => {
+        if(confirm('¿Eliminar carpeta y sus tarjetas?')){
+          state.folders = state.folders.filter(f => f.id !== folder.id); save(); render();
+        }
+      });
+
+      // Drag folder
+      el.addEventListener('dragstart', e => {
+        e.dataTransfer.setData('type', 'folder');
+        e.dataTransfer.setData('id', folder.id);
+        el.classList.add('dragging');
+      });
+      el.addEventListener('dragend', () => el.classList.remove('dragging'));
+      el.addEventListener('dragover', e => e.preventDefault());
+      el.addEventListener('drop', e => {
+        e.preventDefault();
+        const t = e.dataTransfer.getData('type');
+        const id = e.dataTransfer.getData('id');
+        if(t === 'folder' && id !== folder.id){
+          moveFolder(id, folder.id);
+        } else if(t === 'card'){
+          moveCardToFolder(id, folder.id);
+        }
+      });
+
+      const cardsEl = el.querySelector('.cards');
+      if(!folder.items.length){
+        const empty = document.createElement('div'); empty.className='empty'; empty.textContent='Arrastra tarjetas aquí';
+        cardsEl.appendChild(empty);
+      }
+
+      folder.items.forEach(item => cardsEl.appendChild(renderCard(folder, item)));
+
+      // Visual feedback when dragging over folder body
+      ;['dragenter','dragover'].forEach(ev=>cardsEl.addEventListener(ev, e=>{e.preventDefault(); el.classList.add('drag-over')}));
+      ;['dragleave','drop'].forEach(ev=>cardsEl.addEventListener(ev, ()=>el.classList.remove('drag-over')));
+
+      return el;
+    }
+
+    function renderCard(folder, item){
+      const el = cardTpl.content.firstElementChild.cloneNode(true);
+      el.dataset.id = item.id;
+
+      const title = el.querySelector('.card-title');
+      const desc  = el.querySelector('.card-desc');
+      title.textContent = item.title;
+      desc.textContent = item.desc;
+
+      // Inline edit on double click
+      title.addEventListener('dblclick', () => enableInlineEdit(title, v=>{ item.title = v || 'Sin título'; save(); }));
+      desc.addEventListener('dblclick', () => enableInlineEdit(desc, v=>{ item.desc = v || ''; save(); }));
+
+      // Actions
+      el.querySelector('[data-action="copy"]').addEventListener('click', async () => {
+        try{
+          await navigator.clipboard.writeText(item.desc || item.title);
+          flash(el, '¡Copiado!');
+        }catch{ alert('No se pudo copiar'); }
+      });
+      el.querySelector('[data-action="edit"]').addEventListener('click', () => {
+        // Quick prompt-based edit (keeps UI minimal)
+        const newTitle = prompt('Título', item.title);
+        if(newTitle!==null) item.title = newTitle;
+        const newDesc = prompt('Descripción / Prompt', item.desc);
+        if(newDesc!==null) item.desc = newDesc;
+        save(); render();
+      });
+      el.querySelector('[data-action="delete"]').addEventListener('click', () => {
+        if(confirm('¿Eliminar esta tarjeta?')){
+          folder.items = folder.items.filter(x=>x.id!==item.id); save(); render();
+        }
+      });
+
+      // Drag card
+      el.addEventListener('dragstart', e => {
+        e.dataTransfer.setData('type','card');
+        e.dataTransfer.setData('id', item.id);
+        e.dataTransfer.setData('fromFolder', folder.id);
+        el.classList.add('dragging');
+      });
+      el.addEventListener('dragend', ()=> el.classList.remove('dragging'));
+
+      // Reorder within folder (insert before/after)
+      el.addEventListener('dragover', e => { e.preventDefault(); el.classList.add('drag-over'); });
+      el.addEventListener('dragleave', ()=> el.classList.remove('drag-over'));
+      el.addEventListener('drop', e => {
+        e.preventDefault(); el.classList.remove('drag-over');
+        const t = e.dataTransfer.getData('type'); if(t!=='card') return;
+        const cardId = e.dataTransfer.getData('id');
+        const fromFolder = e.dataTransfer.getData('fromFolder');
+        moveCardBefore(cardId, fromFolder, folder.id, item.id);
+      });
+
+      return el;
+    }
+
+    /*** Moves & helpers ***/
+    function moveFolder(sourceId, targetId){
+      const idxS = state.folders.findIndex(f=>f.id===sourceId);
+      const idxT = state.folders.findIndex(f=>f.id===targetId);
+      if(idxS<0 || idxT<0) return;
+      const [f] = state.folders.splice(idxS,1);
+      state.folders.splice(idxT,0,f);
+      save(); render();
+    }
+
+    function getFolder(id){ return state.folders.find(f=>f.id===id); }
+
+    function moveCardToFolder(cardId, targetFolderId){
+      const { card, fromFolder } = findCard(cardId);
+      if(!card) return;
+      const target = getFolder(targetFolderId);
+      if(!target) return;
+      // remove from old
+      fromFolder.items = fromFolder.items.filter(c=>c.id!==cardId);
+      // add to end of new
+      target.items.push(card);
+      save(); render();
+    }
+
+    function moveCardBefore(cardId, fromFolderId, toFolderId, beforeCardId){
+      if(cardId===beforeCardId && fromFolderId===toFolderId) return;
+      const { card, fromFolder } = findCard(cardId);
+      if(!card) return;
+      const toFolder = getFolder(toFolderId);
+      if(!toFolder) return;
+      // remove
+      fromFolder.items = fromFolder.items.filter(c=>c.id!==cardId);
+      // insert before
+      const idx = toFolder.items.findIndex(c=>c.id===beforeCardId);
+      if(idx===-1) toFolder.items.push(card); else toFolder.items.splice(idx,0,card);
+      save(); render();
+    }
+
+    function findCard(cardId){
+      for(const f of state.folders){
+        const card = f.items.find(c=>c.id===cardId);
+        if(card) return { card, fromFolder: f };
+      }
+      return { card:null, fromFolder:null };
+    }
+
+    function enableInlineEdit(el, onCommit){
+      el.setAttribute('contenteditable','true');
+      const prev = el.textContent;
+      el.focus();
+      selectAllText(el);
+      const commit = ()=>{ el.setAttribute('contenteditable','false'); onCommit(el.textContent.trim()); };
+      const cancel = ()=>{ el.textContent = prev; el.setAttribute('contenteditable','false'); };
+      const onKey = (e)=>{
+        if(e.key==='Enter'){ e.preventDefault(); commit(); cleanup(); }
+        if(e.key==='Escape'){ cancel(); cleanup(); }
+      };
+      const onBlur= ()=>{ commit(); cleanup(); };
+      el.addEventListener('keydown', onKey);
+      el.addEventListener('blur', onBlur, { once:true });
+      function cleanup(){ el.removeEventListener('keydown', onKey); }
+    }
+
+    function selectAllText(el){
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges(); sel.addRange(range);
+    }
+
+    function flash(el, text){
+      const n = document.createElement('div');
+      n.textContent = text; n.style.position='absolute'; n.style.padding='6px 10px';
+      n.style.background='var(--accent)'; n.style.color='#0b1220'; n.style.borderRadius='10px';
+      n.style.boxShadow='0 10px 30px rgba(0,0,0,.3)'; n.style.transform='translate(-50%,-50%)';
+      const rect = el.getBoundingClientRect();
+      n.style.left = rect.left + rect.width/2 + 'px';
+      n.style.top  = rect.top + 'px';
+      n.style.zIndex = 10000; n.style.pointerEvents='none';
+      document.body.appendChild(n); setTimeout(()=>n.remove(), 900);
+    }
+
+    /*** Top bar actions ***/
+    document.getElementById('addFolderBtn').addEventListener('click', () => {
+      const name = prompt('Nombre de la carpeta','Nueva carpeta');
+      if(name===null) return;
+      state.folders.push({ id: uid(), name: name || 'Nueva carpeta', items: []});
+      save(); render();
+    });
+    document.getElementById('addCardBtn').addEventListener('click', () => {
+      if(!state.folders.length){ alert('Crea primero una carpeta.'); return; }
+      const title = prompt('Título de la tarjeta','Nuevo prompt'); if(title===null) return;
+      const desc = prompt('Descripción / Prompt',''); if(desc===null) return;
+      state.folders[0].items.push({ id: uid(), title: title || 'Sin título', desc: desc || ''});
+      save(); render();
+    });
+
+    // Export / Import
+    document.getElementById('exportBtn').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(state,null,2)], {type:'application/json'});
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+      a.download = 'prompts.json'; a.click(); URL.revokeObjectURL(a.href);
+    });
+    document.getElementById('importInput').addEventListener('change', (e) => {
+      const file = e.target.files[0]; if(!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try{
+          const data = JSON.parse(reader.result);
+          if(!data || !Array.isArray(data.folders)) throw new Error('Formato inválido');
+          state = data; save(); render();
+        }catch(err){ alert('No se pudo importar: ' + err.message); }
+      };
+      reader.readAsText(file);
+      e.target.value = '';
+    });
+
+    // Initial render
+    render();
+  </script>
+</body>
+</html>
